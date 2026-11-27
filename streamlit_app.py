@@ -19,13 +19,13 @@ def stamp(t):
 @st.cache_resource
 def model():
     from faster_whisper import WhisperModel
-    return WhisperModel("tiny", device="cpu", compute_type="int8")
+    return WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=2, num_workers=1)
 
 st.caption("Trascrizione italiana, proposte di clip, sottotitoli e export verticale. Le proposte non identificano ancora automaticamente le battute.")
 u = st.file_uploader("Carica performance", type=["mp4","mov","mkv","webm"])
 if u is None:
     st.stop()
-if not shutil.which("ffmpeg"):
+if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
     st.error("FFmpeg non disponibile")
     st.stop()
 import hashlib
@@ -43,13 +43,20 @@ if st.button("Analizza performance", type="primary"):
                 src = Path(d)/"input"
                 src.write_bytes(data)
                 duration = float(run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(src)]))
-                parts, _ = model().transcribe(str(src), language="it", word_timestamps=True, vad_filter=True)
+                import numpy as np
+                pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"], check=True, capture_output=True).stdout
+                audio = np.frombuffer(pcm, dtype="<f4").copy()
+                if audio.size == 0:
+                    raise ValueError("Il video non contiene audio decodificabile.")
+                parts, _ = model().transcribe(audio, language="it", word_timestamps=True, vad_filter=True, beam_size=1)
                 segments = []
                 for s in parts:
                     segments.append(dict(start=s.start,end=s.end,text=s.text.strip(),words=[(w.start,w.end,w.word) for w in s.words or []]))
                 st.session_state.analysis = (duration,segments)
     except Exception as e:
-        st.error(str(e))
+        st.error(f"{type(e).__name__}: {e}")
+        with st.expander("Dettagli tecnici"):
+            st.exception(e)
 if "analysis" not in st.session_state:
     st.stop()
 duration, segments = st.session_state.analysis
@@ -79,6 +86,7 @@ for i,(a,b,t) in enumerate(picks):
             chosen.append((start,end,hook))
 resolution=st.selectbox("Risoluzione",["720×1280","1080×1920"])
 if st.button("Crea Reel",disabled=not chosen):
+    st.session_state.pop("bundle", None)
     try:
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
